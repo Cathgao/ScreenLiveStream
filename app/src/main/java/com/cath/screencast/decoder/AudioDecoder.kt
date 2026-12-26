@@ -162,7 +162,7 @@ class AudioDecoder {
                     break
                 }
             }
-            if (feedAnchorPtsMs > 0 && feedAnchorWallTimeNs > 0) {
+            if (feedAnchorPtsMs >= 0 && feedAnchorWallTimeNs > 0) {
                 feedAnchorWallTimeNs -= (-diffMs * 1_000_000L)
             }
             AppLogger.w(TAG, "[AV_SYNC] Significant audio lag detected (diff=${diffMs}ms). Fast-forwarded audio (purged $droppedCount tasks).")
@@ -352,7 +352,7 @@ class AudioDecoder {
         feedThread = thread(start = true, name = "AudioDecoderFeedThread") {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
             val targetJitterMs = if (jitterBufferMs > 0) jitterBufferMs else 25
-            val isLowLatency = targetJitterMs <= 50
+            val isLowLatency = isLowLatencyMode || targetJitterMs <= 50
 
             while (isFeeding) {
                 try {

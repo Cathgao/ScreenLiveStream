@@ -15,6 +15,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.concurrent.thread
 
 class VideoDecoder {
+    private val codecLock = Any()
     private var decoder: MediaCodec? = null
     @Volatile
     private var isDecoderReady = false
@@ -25,8 +26,6 @@ class VideoDecoder {
     private var hasReceivedFirstKeyframe = false
     private var lastFrameSeq = -1
     private var lastTimestampMs = -1L
-    @Volatile
-    private var referenceLost = false
 
     @Volatile
     private var isDraining = false
@@ -95,27 +94,35 @@ class VideoDecoder {
     }
 
     fun setSurface(surface: Surface?) {
-        if (targetSurface != surface) {
-            targetSurface = surface
-            if (surface != null && isDecoderReady && decoder != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    try {
-                        decoder?.setOutputSurface(surface)
-                        AppLogger.i(TAG, "Successfully updated decoder output surface dynamically via setOutputSurface.")
-                        return
-                    } catch (e: Exception) {
-                        AppLogger.w(TAG, "setOutputSurface failed, restarting decoder: ${e.message}")
+        synchronized(codecLock) {
+            if (targetSurface != surface) {
+                targetSurface = surface
+                if (surface != null && isDecoderReady && decoder != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        try {
+                            decoder?.setOutputSurface(surface)
+                            AppLogger.i(TAG, "Successfully updated decoder output surface dynamically via setOutputSurface.")
+                            return
+                        } catch (e: Exception) {
+                            AppLogger.w(TAG, "setOutputSurface failed, restarting decoder: ${e.message}")
+                        }
                     }
+                    val isHevc = currentCodec == VideoCodec.H265
+                    startLocked(surface, isHevc, lastCodecConfigData)
                 }
-                val isHevc = currentCodec == VideoCodec.H265
-                start(surface, isHevc, lastCodecConfigData)
             }
         }
     }
 
     fun start(surface: Surface, isHevc: Boolean, codecConfigData: ByteArray? = null) {
+        synchronized(codecLock) {
+            startLocked(surface, isHevc, codecConfigData)
+        }
+    }
+
+    private fun startLocked(surface: Surface, isHevc: Boolean, codecConfigData: ByteArray? = null) {
         val configData = codecConfigData ?: lastCodecConfigData
-        stop()
+        stopLocked()
         targetSurface = surface
         val mimeType = if (isHevc) VideoCodec.H265.mimeType else VideoCodec.H264.mimeType
         currentCodec = if (isHevc) VideoCodec.H265 else VideoCodec.H264
@@ -171,7 +178,7 @@ class VideoDecoder {
             startFeedThread(mc)
         } catch (e: Exception) {
             AppLogger.e(TAG, "Failed to start VideoDecoder for $mimeType", e)
-            stop()
+            stopLocked()
         }
     }
 
@@ -245,48 +252,6 @@ class VideoDecoder {
             // 4. Legacy OMX / Google Software Decoder (e.g. OMX.google.hevc.decoder)
             else -> 4
         }
-    }
-
-    private fun extractSpsAndPps(data: ByteArray): Pair<ByteArray?, ByteArray?> {
-        val len = data.size
-        var sps: ByteArray? = null
-        var pps: ByteArray? = null
-        var lastNalStart = -1
-        var lastNalType = -1
-        var i = 0
-
-        fun flushNal(endIndex: Int) {
-            if (lastNalStart != -1 && endIndex > lastNalStart) {
-                val nalBytes = data.copyOfRange(lastNalStart, endIndex)
-                if (lastNalType == 7 && sps == null) {
-                    sps = nalBytes
-                } else if (lastNalType == 8 && pps == null) {
-                    pps = nalBytes
-                }
-            }
-        }
-
-        while (i < len - 2) {
-            var startCodeLen = 0
-            if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
-                if (data[i + 2] == 1.toByte()) {
-                    startCodeLen = 3
-                } else if (i < len - 3 && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte()) {
-                    startCodeLen = 4
-                }
-            }
-            if (startCodeLen > 0) {
-                flushNal(i)
-                lastNalStart = i
-                val payloadOffset = i + startCodeLen
-                lastNalType = if (payloadOffset < len) data[payloadOffset].toInt() and 0x1F else -1
-                i += startCodeLen
-            } else {
-                i++
-            }
-        }
-        flushNal(len)
-        return Pair(sps, pps)
     }
 
     private fun containsParameterSets(data: ByteArray, length: Int, isHevc: Boolean): Boolean {
@@ -399,6 +364,7 @@ class VideoDecoder {
             var isPrebuffering = true
             var anchorWallTimeNs = 0L
             var anchorPtsMs = -1L
+            var accumulatedShiftMs = 0L
 
             while (isFeeding) {
                 try {
@@ -449,8 +415,13 @@ class VideoDecoder {
                             onPlaybackAnchorSet?.invoke(anchorWallTimeNs, anchorPtsMs)
                         } else {
                             // Gentle clock-drift compensation in low-latency mode if backlog grows
-                            if (isLowLatency && taskQueue.size > 5) {
+                            if (isLowLatency && taskQueue.size > 8) {
                                 anchorWallTimeNs -= 1_000_000L
+                                accumulatedShiftMs += 1L
+                                if (accumulatedShiftMs >= 30L) {
+                                    accumulatedShiftMs = 0L
+                                    onPlaybackAnchorSet?.invoke(anchorWallTimeNs, anchorPtsMs)
+                                }
                             }
                             val targetTimeNs = anchorWallTimeNs + relPtsMs * 1_000_000L
                             val now = System.nanoTime()
@@ -535,108 +506,118 @@ class VideoDecoder {
         seq: Int
     ) {
         val codecType = if (isHevc) VideoCodec.H265 else VideoCodec.H264
-        val surf = targetSurface ?: return
         if (frameSize <= 0 || frameSize > frameBytes.size) return
 
-        if (isCodecConfig) {
-            val configChanged = !equalsSlice(lastCodecConfigData, frameBytes, frameSize)
-            if (!isDecoderReady || currentCodec != codecType || configChanged) {
-                val configCopy = frameBytes.copyOf(frameSize)
-                lastCodecConfigData = configCopy
-                AppLogger.i(TAG, "Initializing decoder with CodecConfig, size: $frameSize")
-                start(surf, isHevc, configCopy)
+        synchronized(codecLock) {
+            val surf = targetSurface ?: return
+
+            if (isCodecConfig) {
+                val configChanged = !equalsSlice(lastCodecConfigData, frameBytes, frameSize)
+                if (!isDecoderReady || currentCodec != codecType || configChanged) {
+                    val configCopy = frameBytes.copyOf(frameSize)
+                    lastCodecConfigData = configCopy
+                    AppLogger.i(TAG, "Initializing decoder with CodecConfig, size: $frameSize")
+                    startLocked(surf, isHevc, configCopy)
+                }
+                return
             }
-            return
-        }
 
-        if (!isDecoderReady || currentCodec != codecType) {
-            start(surf, isHevc, lastCodecConfigData)
-        }
-
-        if (lastTimestampMs != -1L && timestampMs < lastTimestampMs - 1000) {
-            AppLogger.i(TAG, "Timestamp reset detected (old=$lastTimestampMs, new=$timestampMs). Restarting decoder.")
-            val savedConfig = lastCodecConfigData
-            stop()
-            start(surf, isHevc, savedConfig)
-        }
-        lastTimestampMs = timestampMs
-
-        if (isKeyframe) {
-            if (!hasReceivedFirstKeyframe) {
-                AppLogger.i(TAG, "First video Keyframe received (seq=$seq). Starting decoding!")
+            if (!isDecoderReady || currentCodec != codecType) {
+                startLocked(surf, isHevc, lastCodecConfigData)
             }
-            hasReceivedFirstKeyframe = true
-            referenceLost = false
-            lastFrameSeq = seq
 
-            val dropThreshold = if (jitterBufferMs > 500) 350 else 60
-            if (taskQueue.size > dropThreshold) {
-                while (taskQueue.isNotEmpty()) {
-                    val task = taskQueue.poll()
-                    if (task != null) recycleTask(task)
+            if (lastTimestampMs != -1L && timestampMs < lastTimestampMs - 1000) {
+                AppLogger.i(TAG, "Timestamp reset detected (old=$lastTimestampMs, new=$timestampMs). Restarting decoder.")
+                val savedConfig = lastCodecConfigData
+                stopLocked()
+                startLocked(surf, isHevc, savedConfig)
+            }
+            lastTimestampMs = timestampMs
+
+            if (isKeyframe) {
+                if (!hasReceivedFirstKeyframe) {
+                    AppLogger.i(TAG, "First video Keyframe received (seq=$seq). Starting decoding!")
+                }
+                hasReceivedFirstKeyframe = true
+                lastFrameSeq = seq
+
+                val dropThreshold = if (jitterBufferMs > 500) 350 else 60
+                if (taskQueue.size > dropThreshold) {
+                    while (taskQueue.isNotEmpty()) {
+                        val task = taskQueue.poll()
+                        if (task != null) recycleTask(task)
+                    }
                 }
             }
-        }
 
-        if (!hasReceivedFirstKeyframe) {
-            return
-        }
+            if (!hasReceivedFirstKeyframe) {
+                return
+            }
 
-        if (!isKeyframe) {
-            if (lastFrameSeq != -1 && seq > lastFrameSeq + 1) {
-                val gap = seq - lastFrameSeq - 1
-                AppLogger.w(TAG, "Sequence gap detected: last=$lastFrameSeq, current=$seq, gap=$gap. Requesting IDR keyframe.")
+            if (!isKeyframe) {
+                if (lastFrameSeq != -1 && seq > lastFrameSeq + 1) {
+                    val gap = seq - lastFrameSeq - 1
+                    AppLogger.w(TAG, "Sequence gap detected: last=$lastFrameSeq, current=$seq, gap=$gap. Requesting IDR keyframe.")
+                    notifyReferenceLost()
+                }
+
+                if (lastFrameSeq != -1 && seq <= lastFrameSeq) {
+                    return
+                }
+            }
+
+            lastFrameSeq = seq
+
+            if (!isDecoderReady) return
+
+            // In low latency mode, if taskQueue has accumulated excessive backlog (> 50 frames, ~700ms), request Keyframe to catch up cleanly
+            if (jitterBufferMs <= 100 && taskQueue.size >= 50) {
                 notifyReferenceLost()
             }
 
-            if (lastFrameSeq != -1 && seq < lastFrameSeq) {
-                return
+            val needsConfig = isKeyframe && lastCodecConfigData != null && !containsParameterSets(frameBytes, frameSize, isHevc)
+            val configBytes = if (needsConfig) lastCodecConfigData else null
+            val totalSize = (configBytes?.size ?: 0) + frameSize
+
+            val task = obtainTask(totalSize)
+            if (configBytes != null) {
+                System.arraycopy(configBytes, 0, task.data, 0, configBytes.size)
+                System.arraycopy(frameBytes, 0, task.data, configBytes.size, frameSize)
+            } else {
+                System.arraycopy(frameBytes, 0, task.data, 0, frameSize)
             }
-        }
+            task.size = totalSize
+            task.isKeyframe = isKeyframe
+            task.isCodecConfig = isCodecConfig
+            task.isHevc = isHevc
+            task.timestampMs = timestampMs
+            task.seq = seq
 
-        lastFrameSeq = seq
-
-        if (!isDecoderReady) return
-
-        // In low latency mode, if taskQueue has accumulated excessive backlog (> 50 frames, ~700ms), request Keyframe to catch up cleanly
-        if (jitterBufferMs <= 100 && taskQueue.size >= 50) {
-            notifyReferenceLost()
-        }
-
-        val needsConfig = isKeyframe && lastCodecConfigData != null && !containsParameterSets(frameBytes, frameSize, isHevc)
-        val configBytes = if (needsConfig) lastCodecConfigData else null
-        val totalSize = (configBytes?.size ?: 0) + frameSize
-
-        val task = obtainTask(totalSize)
-        if (configBytes != null) {
-            System.arraycopy(configBytes, 0, task.data, 0, configBytes.size)
-            System.arraycopy(frameBytes, 0, task.data, configBytes.size, frameSize)
-        } else {
-            System.arraycopy(frameBytes, 0, task.data, 0, frameSize)
-        }
-        task.size = totalSize
-        task.isKeyframe = isKeyframe
-        task.isCodecConfig = isCodecConfig
-        task.isHevc = isHevc
-        task.timestampMs = timestampMs
-        task.seq = seq
-
-        lastQueuedTimestampMs = timestampMs
-        if (!taskQueue.offer(task)) {
-            AppLogger.w(TAG, "Video decoder task queue full! Dropping frame seq=$seq and requesting IDR.")
-            recycleTask(task)
-            notifyReferenceLost()
+            lastQueuedTimestampMs = timestampMs
+            if (!taskQueue.offer(task)) {
+                AppLogger.w(TAG, "Video decoder task queue full! Dropping frame seq=$seq and requesting IDR.")
+                recycleTask(task)
+                notifyReferenceLost()
+            }
         }
     }
 
     fun stop() {
+        synchronized(codecLock) {
+            stopLocked()
+        }
+    }
+
+    private fun stopLocked() {
         stopDrainThread()
         stopFeedThread()
         isDecoderReady = false
         hasReceivedFirstKeyframe = false
         lastFrameSeq = -1
         lastTimestampMs = -1L
-        referenceLost = false
+        lastQueuedTimestampMs = -1L
+        videoWidth = 0
+        videoHeight = 0
         lastCodecConfigData = null
         activeDecoderName = "未运行"
         while (taskQueue.isNotEmpty()) {
@@ -654,24 +635,67 @@ class VideoDecoder {
     }
 
     fun flushDecoder() {
-        try {
-            decoder?.flush()
-            while (taskQueue.isNotEmpty()) {
-                val task = taskQueue.poll()
-                if (task != null) recycleTask(task)
+        synchronized(codecLock) {
+            try {
+                decoder?.flush()
+                while (taskQueue.isNotEmpty()) {
+                    val task = taskQueue.poll()
+                    if (task != null) recycleTask(task)
+                }
+                hasReceivedFirstKeyframe = false
+                lastFrameSeq = -1
+                AppLogger.i(TAG, "Decoder flushed successfully.")
+            } catch (e: Exception) {
+                AppLogger.e(TAG, "Error flushing decoder", e)
             }
-            hasReceivedFirstKeyframe = false
-            lastFrameSeq = -1
-            referenceLost = false
-            AppLogger.i(TAG, "Decoder flushed successfully.")
-        } catch (e: Exception) {
-            AppLogger.e(TAG, "Error flushing decoder", e)
         }
     }
 
     companion object {
         private const val TAG = "VideoDecoder"
         private val cachedDecoderNames = ConcurrentHashMap<String, List<String>>()
+
+        internal fun extractSpsAndPps(data: ByteArray, length: Int = data.size): Pair<ByteArray?, ByteArray?> {
+            val len = length.coerceAtMost(data.size)
+            var sps: ByteArray? = null
+            var pps: ByteArray? = null
+            var lastNalStart = -1
+            var lastNalType = -1
+            var i = 0
+
+            fun flushNal(endIndex: Int) {
+                if (lastNalStart != -1 && endIndex > lastNalStart) {
+                    val nalBytes = data.copyOfRange(lastNalStart, endIndex)
+                    if (lastNalType == 7 && sps == null) {
+                        sps = nalBytes
+                    } else if (lastNalType == 8 && pps == null) {
+                        pps = nalBytes
+                    }
+                }
+            }
+
+            while (i < len - 2) {
+                var startCodeLen = 0
+                if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
+                    if (data[i + 2] == 1.toByte()) {
+                        startCodeLen = 3
+                    } else if (i < len - 3 && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte()) {
+                        startCodeLen = 4
+                    }
+                }
+                if (startCodeLen > 0) {
+                    flushNal(i)
+                    lastNalStart = i
+                    val payloadOffset = i + startCodeLen
+                    lastNalType = if (payloadOffset < len) data[payloadOffset].toInt() and 0x1F else -1
+                    i += startCodeLen
+                } else {
+                    i++
+                }
+            }
+            flushNal(len)
+            return Pair(sps, pps)
+        }
     }
 }
 
