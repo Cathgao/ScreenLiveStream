@@ -22,6 +22,11 @@ jobs:
           distribution: 'temurin'
           cache: gradle
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
@@ -29,7 +34,11 @@ jobs:
         env:
           ENCODED_STRING: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
-          echo $ENCODED_STRING | base64 -d > release.jks
+          if [ -z "$ENCODED_STRING" ]; then
+            echo "::error::KEYSTORE_BASE64 secret is empty."
+            exit 1
+          fi
+          echo "$ENCODED_STRING" | base64 -d > release.jks
 
       - name: Parse version from tag
         run: |
@@ -57,7 +66,7 @@ jobs:
           KEYSTORE_PATH: ${{ github.workspace }}/release.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew assembleRelease -PversionCode=$VERSION_CODE -PversionName="$VERSION_NAME"
+        run: ./gradlew :app:assembleRelease -PversionCode=$VERSION_CODE -PversionName="$VERSION_NAME"
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
