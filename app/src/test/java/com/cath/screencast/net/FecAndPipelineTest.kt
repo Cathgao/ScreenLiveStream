@@ -225,4 +225,76 @@ class FecAndPipelineTest {
         assertEquals(3000, logs.size)
         assertTrue(logs.last().contains("line-3499"))
     }
+
+    @Test
+    fun `packet protocol does not misclassify stream stop as idr request`() {
+        val stopPkt = PacketProtocol.buildStreamStopPacket()
+        assertTrue(PacketProtocol.isStreamStopPacket(stopPkt, stopPkt.size))
+        assertEquals(null, PacketProtocol.readProbeSequence(stopPkt, stopPkt.size))
+
+        val idrPkt = ByteArray(PacketProtocol.HEADER_SIZE)
+        idrPkt[0] = PacketProtocol.MAGIC_0
+        idrPkt[1] = PacketProtocol.MAGIC_1
+        idrPkt[2] = PacketProtocol.VERSION
+        idrPkt[3] = PacketProtocol.FLAG_IDR_REQUEST
+        val parsed = PacketProtocol.readProbeSequence(idrPkt, idrPkt.size)
+        assertTrue(parsed != null && parsed.isIdrRequest)
+    }
+
+    @Test
+    fun `lan discovery parses device names containing colons`() {
+        val parsed = LanDiscovery.parseDiscoveryMessage("QUEST_CAST_BEACON:Alice: Quest 3:9001:TCP")
+        assertTrue(parsed != null)
+        assertEquals("Alice: Quest 3", parsed!!.first)
+        assertEquals(9001, parsed.second)
+        assertEquals(com.cath.screencast.model.TransportProtocol.TCP, parsed.third)
+
+        val ackParsed = LanDiscovery.parseDiscoveryMessage("QUEST_CAST_RECEIVER_ACK:Room:2:8888:UDP")
+        assertTrue(ackParsed != null)
+        assertEquals("Room:2", ackParsed!!.first)
+        assertEquals(8888, ackParsed.second)
+        assertEquals(com.cath.screencast.model.TransportProtocol.UDP, ackParsed.third)
+    }
+
+    @Test
+    fun `udp fec streamer flushes stream stop signal when stop follows immediately`() {
+        val port = DatagramSocket(0).use { it.localPort }
+        val receiver = UdpFecReceiver(port)
+        val streamer = UdpFecStreamer(targetBitrateKbps = 16000, targetFps = 90)
+        val stopLatch = CountDownLatch(1)
+
+        receiver.onStreamStop = { stopLatch.countDown() }
+        receiver.start(port)
+        Thread.sleep(50)
+        streamer.start("127.0.0.1", port)
+        Thread.sleep(80)
+
+        try {
+            streamer.sendStreamStopSignal()
+            streamer.stop()
+            assertTrue("Expected receiver to observe STREAM_STOP packet", stopLatch.await(2, TimeUnit.SECONDS))
+        } finally {
+            receiver.stop()
+        }
+    }
+
+    @Test
+    fun `video decoder splits h264 sps and pps cleanly`() {
+        val annexB = byteArrayOf(
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE.toByte(), 0x3C.toByte(), 0x80.toByte()
+        )
+        val (sps, pps) = com.cath.screencast.decoder.VideoDecoder.extractSpsAndPps(annexB)
+        assertArrayEquals(byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E), sps)
+        assertArrayEquals(byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x68, 0xCE.toByte(), 0x3C.toByte(), 0x80.toByte()), pps)
+    }
+
+    @Test
+    fun `rtt probe survives rapid start and stop without crashing`() {
+        val probe = RttProbe()
+        repeat(5) {
+            probe.start("127.0.0.1", 9999)
+            probe.stop()
+        }
+    }
 }

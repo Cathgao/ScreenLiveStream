@@ -46,28 +46,6 @@ class VideoEncoder(
     val inputSurface: Surface?
         get() = codecSurface
 
-    // Captured the moment the video encoder produced its first
-    // output frame. Both `presentationTimeUs` (from the SurfaceTexture
-    // queue) and `System.nanoTime()` are recorded together so the
-    // audio encoder can translate its own System.nanoTime()-based
-    // input PTS into a value that is collinear with the video
-    // MediaCodec output PTS. See AudioEncoder for the consumer side.
-    @Volatile
-    var firstFramePtsUs: Long = 0L
-        private set
-    @Volatile
-    var firstFrameRealNs: Long = 0L
-        private set
-    @Volatile
-    var firstFrameCaptured: Boolean = false
-        private set
-
-    // Callback fired on the encoder thread the first time a video
-    // output frame is produced. Sender wires this to AudioEncoder so
-    // the audio PTS domain can be rebased to the video's zero point.
-    var onFirstFrameCaptured: (() -> Unit)? = null
-    var onVideoStart: ((startNs: Long) -> Unit)? = null
-
     fun start() {
         try {
             if (!hasLoggedEncoders) {
@@ -240,14 +218,7 @@ class VideoEncoder(
                                 val nowNs = System.nanoTime()
                                 if (streamStartRealNs == 0L) {
                                     streamStartRealNs = nowNs
-                                    onVideoStart?.invoke(nowNs)
                                     AppLogger.i(TAG, "VideoEncoder established stream start time anchor: $nowNs")
-                                }
-                                if (!firstFrameCaptured) {
-                                    firstFrameCaptured = true
-                                    firstFramePtsUs = bufferInfo.presentationTimeUs
-                                    firstFrameRealNs = nowNs
-                                    onFirstFrameCaptured?.invoke()
                                 }
                                 val timestampMs = ((nowNs - streamStartRealNs) / 1_000_000L).coerceAtLeast(0L)
 

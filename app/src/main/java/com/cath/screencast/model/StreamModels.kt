@@ -238,7 +238,7 @@ data class StreamStats(
     val statsTimestampMs: Long = 0,
     /**
      * Latest rolling RTT in milliseconds from the sender-side
-     * UdpRttProbe. Mirrored to the receiver HUD via FLAG_PING_STATS
+     * RttProbe. Mirrored to the receiver HUD via FLAG_PING_STATS
      * beacons (one per second) so the receiver can show real link
      * latency instead of the wall-clock delta that used to clamp at
      * 1000 ms. 0 means "no beacon received yet".
