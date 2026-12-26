@@ -31,6 +31,28 @@ class QuestReceiverService : Service() {
     val audioDecoder = AudioDecoder()
     val lanDiscovery by lazy { LanDiscovery(this) }
     private var muxerManager: com.cath.screencast.encoder.MuxerManager? = null
+    @Volatile
+    private var pendingRecordVideoConfig: Pair<Boolean, ByteArray>? = null
+
+    private fun configureMuxerVideoFormat(
+        mgr: com.cath.screencast.encoder.MuxerManager,
+        isHevc: Boolean,
+        configBytes: ByteArray,
+        width: Int,
+        height: Int
+    ) {
+        val mime = if (isHevc) android.media.MediaFormat.MIMETYPE_VIDEO_HEVC else android.media.MediaFormat.MIMETYPE_VIDEO_AVC
+        val format = android.media.MediaFormat.createVideoFormat(mime, width, height)
+        if (isHevc) {
+            format.setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(configBytes))
+        } else {
+            val (sps, pps) = VideoDecoder.extractSpsAndPps(configBytes)
+            if (sps != null) format.setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(sps))
+            if (pps != null) format.setByteBuffer("csd-1", java.nio.ByteBuffer.wrap(pps))
+            if (sps == null && pps == null) format.setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(configBytes))
+        }
+        mgr.setVideoFormat(format)
+    }
 
     @Volatile
     var isListening = false
@@ -111,6 +133,12 @@ class QuestReceiverService : Service() {
         createNotificationChannel()
 
         videoDecoder.onVideoSizeChanged = { w, h ->
+            pendingRecordVideoConfig?.let { (isHevc, cfg) ->
+                muxerManager?.let { mgr ->
+                    configureMuxerVideoFormat(mgr, isHevc, cfg, w, h)
+                    pendingRecordVideoConfig = null
+                }
+            }
             mainHandler.post {
                 onVideoSizeChanged?.invoke(w, h)
             }
@@ -145,7 +173,7 @@ class QuestReceiverService : Service() {
 
         startListening(port, autoAnnounce, jitterBufferMs, protocol, isRecordEnabled, lowLatencyMode)
 
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     fun bindSurface(surface: Surface) {
@@ -240,12 +268,16 @@ class QuestReceiverService : Service() {
                 try {
                     val ptsUs = (timestampMs * 1000L).coerceAtLeast(0L)
                     if (isCodecConfig) {
-                        val mime = if (isHevc) android.media.MediaFormat.MIMETYPE_VIDEO_HEVC else android.media.MediaFormat.MIMETYPE_VIDEO_AVC
-                        val w = if (videoDecoder.videoWidth > 0) videoDecoder.videoWidth else 1280
-                        val h = if (videoDecoder.videoHeight > 0) videoDecoder.videoHeight else 720
-                        val format = android.media.MediaFormat.createVideoFormat(mime, w, h)
-                        format.setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(frameBytes.copyOf(frameSize)))
-                        mgr.setVideoFormat(format)
+                        val cfgCopy = frameBytes.copyOf(frameSize)
+                        val w = videoDecoder.videoWidth
+                        val h = videoDecoder.videoHeight
+                        if (w > 0 && h > 0) {
+                            configureMuxerVideoFormat(mgr, isHevc, cfgCopy, w, h)
+                            pendingRecordVideoConfig = null
+                        } else {
+                            // Wait for decoder INFO_OUTPUT_FORMAT_CHANGED so MP4 metadata has the true stream dimensions
+                            pendingRecordVideoConfig = Pair(isHevc, cfgCopy)
+                        }
                     } else {
                         val flags = if (isKeyframe) android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                         mgr.writeVideoSampleAsync(frameBytes, frameSize, ptsUs, flags)
@@ -334,6 +366,7 @@ class QuestReceiverService : Service() {
         hasReceivedFirstFrame = false
         isTimeoutCountdownActive = false
         
+        pendingRecordVideoConfig = null
         try {
             muxerManager?.stop()
         } catch (e: Exception) {

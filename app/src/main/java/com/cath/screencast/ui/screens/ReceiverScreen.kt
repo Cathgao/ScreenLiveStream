@@ -94,13 +94,17 @@ fun ReceiverScreen(
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
 
-    LaunchedEffect(receiverService) {
+    DisposableEffect(receiverService) {
         receiverService?.onStatsUpdated = { newStats ->
             viewModel.updateReceiverStats(newStats)
         }
         receiverService?.onVideoSizeChanged = { w, h ->
             videoWidth = w
             videoHeight = h
+        }
+        onDispose {
+            receiverService?.onStatsUpdated = null
+            receiverService?.onVideoSizeChanged = null
         }
     }
 
@@ -211,7 +215,7 @@ fun ReceiverScreen(
                 },
                 update = { surfaceView ->
                     val holder = surfaceView.holder
-                    if (holder.surface.isValid) {
+                    if (holder.surface.isValid && receiverService?.currentSurface != holder.surface) {
                         receiverService?.bindSurface(holder.surface)
                     }
                 }

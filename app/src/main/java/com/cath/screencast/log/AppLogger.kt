@@ -112,10 +112,20 @@ object AppLogger {
                 }
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
                 if (uri != null) {
-                    resolver.openOutputStream(uri)?.use { os ->
-                        os.write(content.toByteArray())
+                    val out = try {
+                        resolver.openOutputStream(uri)
+                    } catch (e: Exception) {
+                        try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                        throw e
                     }
-                    savedPaths.add("内部存储/Download/$fileName")
+                    if (out != null) {
+                        out.use { os ->
+                            os.write(content.toByteArray())
+                        }
+                        savedPaths.add("内部存储/Download/$fileName")
+                    } else {
+                        try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                    }
                 }
             } catch (e: Exception) {
                 e("AppLogger", "Failed to save log via MediaStore to Downloads", e)

@@ -73,6 +73,8 @@ class MuxerManager(
     @Volatile
     private var isWriterRunning = false
     private var writerThread: Thread? = null
+    @Volatile
+    private var lastQueueDropLogMs = 0L
 
     private fun obtainSampleTask(minSize: Int): SampleTask {
         val task = taskPool.poll() ?: SampleTask()
@@ -141,17 +143,24 @@ class MuxerManager(
                 }
                 val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, contentValues)
                 if (uri != null) {
-                    val pfd = resolver.openFileDescriptor(uri, "rw")
-                    if (pfd != null) {
-                        pfd.use { fd ->
+                    try {
+                        val pfd = resolver.openFileDescriptor(uri, "rw")
+                        if (pfd != null) {
+                            pfd.use { fd ->
+                                mediaMuxer = MediaMuxer(fd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                            }
                             muxerUri = uri
-                            mediaMuxer = MediaMuxer(fd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                             videoTrackIndex = -1
                             audioTrackIndex = -1
                             isStarted = false
+                            AppLogger.i(TAG, "MediaMuxer initialized via MediaStore in public Movies: /sdcard/Movies/QuestCast/$fileName")
+                            return
+                        } else {
+                            resolver.delete(uri, null, null)
                         }
-                        AppLogger.i(TAG, "MediaMuxer initialized via MediaStore in public Movies: /sdcard/Movies/QuestCast/$fileName")
-                        return
+                    } catch (inner: Exception) {
+                        try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                        throw inner
                     }
                 }
             } catch (e: Exception) {
@@ -235,6 +244,11 @@ class MuxerManager(
         task.isVideo = true
         if (!writeQueue.offer(task)) {
             recycleSampleTask(task)
+            val now = System.currentTimeMillis()
+            if (now - lastQueueDropLogMs >= 2000L) {
+                lastQueueDropLogMs = now
+                AppLogger.w(TAG, "MuxerManager writeQueue full, dropping video sample (size=$size)")
+            }
         }
     }
 
@@ -248,6 +262,11 @@ class MuxerManager(
         task.isVideo = false
         if (!writeQueue.offer(task)) {
             recycleSampleTask(task)
+            val now = System.currentTimeMillis()
+            if (now - lastQueueDropLogMs >= 2000L) {
+                lastQueueDropLogMs = now
+                AppLogger.w(TAG, "MuxerManager writeQueue full, dropping audio sample (size=$size)")
+            }
         }
     }
 
@@ -437,8 +456,23 @@ class MuxerManager(
                 } catch (e: Exception) {
                     // Ignore
                 }
+                cleanupEmptyOutputLocked()
                 AppLogger.w(TAG, "MuxerManager released without stop() because it was never started.")
             }
+        }
+    }
+
+    private fun cleanupEmptyOutputLocked() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && muxerUri != null && context != null) {
+                context.contentResolver.delete(muxerUri!!, null, null)
+                muxerUri = null
+            } else if (muxerOutputFile != null && muxerOutputFile!!.exists()) {
+                muxerOutputFile!!.delete()
+                muxerOutputFile = null
+            }
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "Failed to clean up empty muxer output: ${e.message}")
         }
     }
 

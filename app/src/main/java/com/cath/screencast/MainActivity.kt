@@ -236,6 +236,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (viewModel.currentMode.value == AppMode.QUEST_SENDER && !isSenderStreamingState) {
+            viewModel.startLanScan()
+        }
+    }
+
+    override fun onStop() {
+        viewModel.stopLanScan()
+        super.onStop()
+    }
+
     override fun onDestroy() {
         if (isSenderBound) {
             unbindService(senderConnection)
