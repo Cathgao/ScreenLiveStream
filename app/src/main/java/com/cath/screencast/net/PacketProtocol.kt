@@ -115,7 +115,11 @@ object PacketProtocol {
         if (data[0] != MAGIC_0 || data[1] != MAGIC_1) return null
         val flags = data[3].toInt() and 0xFF
 
-        if ((flags and FLAG_IDR_REQUEST.toInt()) != 0) {
+        if (flags == (FLAG_STREAM_STOP.toInt() and 0xFF)) {
+            return null
+        }
+
+        if (flags == (FLAG_IDR_REQUEST.toInt() and 0xFF)) {
             return ProbeType(isReply = false, seq = 0, echoedNanos = 0L, isIdrRequest = true)
         }
 

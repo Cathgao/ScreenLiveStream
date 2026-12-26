@@ -25,9 +25,14 @@ class UdpFecStreamer(
     var isStreaming = false
         private set
     // Set to true once socket + targetAddress are both initialised.
-    // sendThread gates on this to avoid busy-waiting on a null socket.
+    // sendThread gates on this to avoid discarding initial frames (e.g. CodecConfig).
     @Volatile
     private var ready = false
+    private val readyLock = Object()
+    @Volatile
+    private var pendingStreamStop = false
+    @Volatile
+    private var lastQueueDropLogMs = 0L
 
     private val MAX_PAYLOAD = 1300
     private val FEC_GROUP_SIZE = 8
@@ -62,13 +67,31 @@ class UdpFecStreamer(
         var rttMs: Int = 0
         var lossPercent: Float = 0f
         var isStreamStop: Boolean = false
+
+        fun resetFlags() {
+            offset = 0
+            size = 0
+            timestampMs = 0L
+            isKeyframe = false
+            isCodecConfig = false
+            isAudio = false
+            codec = VideoCodec.H264
+            isBeacon = false
+            rttMs = 0
+            lossPercent = 0f
+            isStreamStop = false
+        }
     }
 
     private val taskQueue = ArrayBlockingQueue<FrameTask>(100)
+    // Separate queue so audio frames, stats beacons, and stop signals never stall behind video bursts
+    private val priorityQueue = ArrayBlockingQueue<FrameTask>(64)
+    private val queueSignal = java.util.concurrent.Semaphore(0)
     private val taskPool = ConcurrentLinkedQueue<FrameTask>()
 
     private fun obtainTask(minSize: Int): FrameTask {
         val task = taskPool.poll() ?: FrameTask()
+        task.resetFlags()
         if (task.data.size < minSize) {
             task.data = ByteArray(Math.max(minSize, 512 * 1024))
             task.nativeOrderBuf = ByteBuffer.wrap(task.data).order(java.nio.ByteOrder.nativeOrder())
@@ -78,6 +101,26 @@ class UdpFecStreamer(
 
     private fun recycleTask(task: FrameTask) {
         taskPool.offer(task)
+    }
+
+    private fun sendStreamStopBurst(
+        sock: DatagramSocket,
+        packetBuf: ByteBuffer,
+        reusablePacket: DatagramPacket,
+        addr: InetAddress
+    ) {
+        if (!pendingStreamStop) return
+        pendingStreamStop = false
+        try {
+            reusablePacket.address = addr
+            reusablePacket.port = targetPort
+            packetBuf.clear()
+            packetBuf.put(PacketProtocol.buildStreamStopPacket())
+            reusablePacket.setData(packetBuf.array(), 0, PacketProtocol.HEADER_SIZE)
+            for (i in 0 until 5) {
+                sock.send(reusablePacket)
+            }
+        } catch (_: Exception) {}
     }
 
     private var recvThread: Thread? = null
@@ -159,8 +202,11 @@ class UdpFecStreamer(
         if (isStreaming) return
         isStreaming = true
         ready = false
+        pendingStreamStop = false
         this.targetPort = port
         taskQueue.clear()
+        priorityQueue.clear()
+        queueSignal.drainPermits()
         nextSendTimeNs = System.nanoTime()
 
         sendThread = thread(start = true, name = "UdpStreamerSendThread") {
@@ -173,7 +219,10 @@ class UdpFecStreamer(
                 } catch (_: Exception) {}
                 socket = s
                 targetAddress = InetAddress.getByName(targetIp)
-                ready = true
+                synchronized(readyLock) {
+                    ready = true
+                    readyLock.notifyAll()
+                }
                 AppLogger.i(TAG, "UDP Streamer started targeting $targetIp:$port (trafficClass=0xA0 AC_VI, FEC_GROUP_SIZE=$FEC_GROUP_SIZE, MAX_FEC_GROUPS=$MAX_FEC_GROUPS, targetBitrate=${targetBitrateKbps}Kbps, targetFps=$targetFps)")
 
                 // Start control packet listener (IDR request / Ping echo) on stream socket
@@ -206,6 +255,9 @@ class UdpFecStreamer(
             } catch (e: Exception) {
                 AppLogger.e(TAG, "Error starting UDP streamer", e)
                 isStreaming = false
+                try { socket?.close() } catch (_: Exception) {}
+                socket = null
+                synchronized(readyLock) { readyLock.notifyAll() }
                 return@thread
             }
 
@@ -224,7 +276,17 @@ class UdpFecStreamer(
 
             while (isStreaming) {
                 try {
-                    val task = taskQueue.take()
+                    while (isStreaming && !ready) {
+                        synchronized(readyLock) {
+                            if (isStreaming && !ready) {
+                                readyLock.wait(200L)
+                            }
+                        }
+                    }
+                    if (!isStreaming) break
+
+                    queueSignal.acquire()
+                    val task = priorityQueue.poll() ?: taskQueue.poll() ?: continue
                     val sock = socket
                     val addr = targetAddress
                     if (ready && sock != null && addr != null) {
@@ -233,12 +295,7 @@ class UdpFecStreamer(
                             reusablePacket.port = targetPort
 
                             if (task.isStreamStop) {
-                                packetBuf.clear()
-                                packetBuf.put(PacketProtocol.buildStreamStopPacket())
-                                reusablePacket.setData(packetBuf.array(), 0, PacketProtocol.HEADER_SIZE)
-                                for (i in 0 until 10) {
-                                    sock.send(reusablePacket)
-                                }
+                                sendStreamStopBurst(sock, packetBuf, reusablePacket, addr)
                             } else if (task.isBeacon) {
                                 val flags = 64 // 64 = Beacon
                                 packetBuf.clear()
@@ -392,6 +449,11 @@ class UdpFecStreamer(
                     break
                 }
             }
+            val exitSock = socket
+            val exitAddr = targetAddress
+            if (pendingStreamStop && exitSock != null && !exitSock.isClosed && exitAddr != null) {
+                sendStreamStopBurst(exitSock, packetBuf, reusablePacket, exitAddr)
+            }
         }
     }
     
@@ -422,6 +484,13 @@ class UdpFecStreamer(
         
         if (!taskQueue.offer(task)) {
             recycleTask(task)
+            val now = System.currentTimeMillis()
+            if (now - lastQueueDropLogMs >= 2000L) {
+                lastQueueDropLogMs = now
+                AppLogger.w(TAG, "UDP video taskQueue full, dropping frame (size=$size)")
+            }
+        } else {
+            queueSignal.release()
         }
     }
     
@@ -441,8 +510,15 @@ class UdpFecStreamer(
         task.isAudio = true
         task.isBeacon = false
         
-        if (!taskQueue.offer(task)) {
+        if (!priorityQueue.offer(task)) {
             recycleTask(task)
+            val now = System.currentTimeMillis()
+            if (now - lastQueueDropLogMs >= 2000L) {
+                lastQueueDropLogMs = now
+                AppLogger.w(TAG, "UDP priorityQueue full, dropping audio frame (size=$size)")
+            }
+        } else {
+            queueSignal.release()
         }
     }
     
@@ -454,29 +530,44 @@ class UdpFecStreamer(
         task.rttMs = rttMs
         task.lossPercent = lossPercent
         
-        if (!taskQueue.offer(task)) {
+        if (!priorityQueue.offer(task)) {
             recycleTask(task)
+        } else {
+            queueSignal.release()
         }
     }
     
     override fun sendStreamStopSignal() {
         if (!isStreaming) return
+        pendingStreamStop = true
         taskQueue.clear()
+        priorityQueue.clear()
         val task = obtainTask(0)
         task.isStreamStop = true
-        if (!taskQueue.offer(task)) {
+        if (!priorityQueue.offer(task)) {
             recycleTask(task)
+        } else {
+            queueSignal.release()
         }
     }
     
     override fun stop() {
         isStreaming = false
         ready = false
+        synchronized(readyLock) {
+            readyLock.notifyAll()
+        }
         val recvRef = recvThread
         recvRef?.interrupt()
         recvThread = null
         val sendThreadRef = sendThread
         sendThreadRef?.interrupt()
+        // Wait briefly so sendThread can flush pending STREAM_STOP before closing the socket
+        if (pendingStreamStop && sendThreadRef != null && sendThreadRef.isAlive) {
+            try {
+                sendThreadRef.join(300L)
+            } catch (_: InterruptedException) {}
+        }
         try {
             socket?.close()
         } catch (_: Exception) {}
@@ -498,6 +589,9 @@ class UdpFecStreamer(
                 recvRef.join(500L)
             } catch (_: Exception) {}
         }
+        pendingStreamStop = false
         taskQueue.clear()
+        priorityQueue.clear()
+        queueSignal.drainPermits()
     }
 }

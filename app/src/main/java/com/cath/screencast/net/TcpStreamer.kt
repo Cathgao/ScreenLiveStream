@@ -37,6 +37,8 @@ class TcpStreamer : IStreamer {
 
     @Volatile
     private var isConnected = false
+    @Volatile
+    private var pendingStreamStop = false
     private val socketLock = Object()
     @Volatile
     private var needSendCachedConfig = false
@@ -57,6 +59,19 @@ class TcpStreamer : IStreamer {
         var rttMs: Int = 0
         var lossPercent: Float = 0f
         var isStreamStop: Boolean = false
+
+        fun resetFlags() {
+            size = 0
+            timestampMs = 0L
+            isKeyframe = false
+            isCodecConfig = false
+            isAudio = false
+            codec = VideoCodec.H264
+            isBeacon = false
+            rttMs = 0
+            lossPercent = 0f
+            isStreamStop = false
+        }
     }
 
     private val taskQueue = ArrayBlockingQueue<FrameTask>(100)
@@ -64,6 +79,7 @@ class TcpStreamer : IStreamer {
 
     private fun obtainTask(minSize: Int): FrameTask {
         val task = taskPool.poll() ?: FrameTask()
+        task.resetFlags()
         if (task.data.size < minSize) {
             task.data = ByteArray(Math.max(minSize, 512 * 1024))
         }
@@ -121,6 +137,7 @@ class TcpStreamer : IStreamer {
         this.targetIp = targetIp
         this.targetPort = port
         this.isConnected = true
+        this.pendingStreamStop = false
         taskQueue.clear()
 
         connectThread = thread(start = true, name = "TcpStreamerConnectThread") {
@@ -186,6 +203,7 @@ class TcpStreamer : IStreamer {
                                 writeCachedConfigsLocked(activeDos)
                             }
                             if (task.isStreamStop) {
+                                pendingStreamStop = false
                                 val flags = PacketProtocol.FLAG_STREAM_STOP
                                 headerBuf.clear()
                                 headerBuf.put(PacketProtocol.MAGIC_0)
@@ -265,6 +283,22 @@ class TcpStreamer : IStreamer {
                 } catch (e: Exception) {
                     SessionLog.e(TAG, "Exception in sendThread", e)
                 }
+            }
+            val exitDos = dataOutputStream
+            if (pendingStreamStop && exitDos != null) {
+                pendingStreamStop = false
+                try {
+                    headerBuf.clear()
+                    headerBuf.put(PacketProtocol.MAGIC_0)
+                    headerBuf.put(PacketProtocol.MAGIC_1)
+                    headerBuf.put(PacketProtocol.VERSION)
+                    headerBuf.put(PacketProtocol.FLAG_STREAM_STOP)
+                    headerBuf.putInt(0)
+                    headerBuf.putLong(0L)
+                    headerBuf.putInt(0)
+                    exitDos.write(headerData, 0, 20)
+                    exitDos.flush()
+                } catch (_: Exception) {}
             }
         }
     }
@@ -368,6 +402,7 @@ class TcpStreamer : IStreamer {
 
     override fun sendStreamStopSignal() {
         if (!isConnected) return
+        pendingStreamStop = true
         taskQueue.clear()
         val task = obtainTask(0)
         task.isStreamStop = true
@@ -386,6 +421,12 @@ class TcpStreamer : IStreamer {
         connectThread = null
         val sendThreadRef = sendThread
         sendThreadRef?.interrupt()
+        // Wait briefly so sendThread can flush pending STREAM_STOP before closing the socket
+        if (pendingStreamStop && sendThreadRef != null && sendThreadRef.isAlive) {
+            try {
+                sendThreadRef.join(300L)
+            } catch (_: InterruptedException) {}
+        }
         closeSocketQuietly()
         if (sendThreadRef != null && sendThreadRef.isAlive) {
             try {
@@ -403,6 +444,7 @@ class TcpStreamer : IStreamer {
                 connectThreadRef.join(1_000L)
             } catch (_: Exception) {}
         }
+        pendingStreamStop = false
         sendThread = null
         taskQueue.clear()
     }

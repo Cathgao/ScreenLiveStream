@@ -7,6 +7,7 @@ import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicLong
 
 import com.cath.screencast.model.StreamStats
 
@@ -17,6 +18,7 @@ class UdpFecReceiver(private val listenPort: Int) : IReceiver {
     var isListening = false
         private set
         
+    @Volatile
     private var socket: DatagramSocket? = null
     private var receiverThread: Thread? = null
     override var onFrameAssembled: ((ByteArray, Int, Boolean, Boolean, Boolean, Long, Int) -> Unit)? = null
@@ -44,9 +46,12 @@ class UdpFecReceiver(private val listenPort: Int) : IReceiver {
     private var lastReportedRttMs = 0
     private var lastReportedLossPercent = 0f
 
+    @Volatile
     private var lastSenderAddress: InetAddress? = null
+    @Volatile
     private var lastSenderPort: Int = 0
-    private var lastKeyframeRequestTime = 0L
+    private val lastKeyframeRequestTime = AtomicLong(0L)
+    @Volatile
     private var lastKeyframeReceivedTime = 0L
     
     private class FrameBuffer {
@@ -350,8 +355,13 @@ class UdpFecReceiver(private val listenPort: Int) : IReceiver {
                         frameBuffers[seq] = fb
                         if (seq > highestSeenSeq) highestSeenSeq = seq
                         cleanOldFrames(highestSeenSeq, now)
-                    } else if (now - lastCleanupTimeMs >= 20L) {
-                        cleanOldFrames(highestSeenSeq, now)
+                    } else {
+                        if (fb.totalFragments != totalFragments || fb.frameSize != frameSize) {
+                            continue
+                        }
+                        if (now - lastCleanupTimeMs >= 20L) {
+                            cleanOldFrames(highestSeenSeq, now)
+                        }
                     }
                     fb.lastUpdate = now
 
@@ -404,16 +414,19 @@ class UdpFecReceiver(private val listenPort: Int) : IReceiver {
     private fun sendKeyframeRequest() {
         val s = socket ?: return
         val addr = lastSenderAddress ?: return
+        val port = lastSenderPort
+        if (port <= 0) return
         val now = System.currentTimeMillis()
-        if (now - lastKeyframeRequestTime < 600L || now - lastKeyframeReceivedTime < 350L) return
-        lastKeyframeRequestTime = now
+        if (now - lastKeyframeReceivedTime < 350L) return
+        val prevReq = lastKeyframeRequestTime.get()
+        if (now - prevReq < 600L || !lastKeyframeRequestTime.compareAndSet(prevReq, now)) return
         val idrReq = ByteArray(22)
         idrReq[0] = PacketProtocol.MAGIC_0
         idrReq[1] = PacketProtocol.MAGIC_1
         idrReq[2] = PacketProtocol.VERSION
         idrReq[3] = PacketProtocol.FLAG_IDR_REQUEST
         try {
-            s.send(DatagramPacket(idrReq, idrReq.size, addr, lastSenderPort))
+            s.send(DatagramPacket(idrReq, idrReq.size, addr, port))
             AppLogger.i(TAG, "[IDR_REQUEST] Sent instant IDR Keyframe Request (PLI) to sender.")
         } catch (_: Exception) {}
     }
@@ -567,6 +580,8 @@ class UdpFecReceiver(private val listenPort: Int) : IReceiver {
             if (!slot.isOccupied) continue
             val delta = slot.seq - nextExpectedSeq
             if (delta < 0) {
+                totalDroppedFrames++
+                windowDroppedFrames++
                 slot.fb?.let { recycleFrameBuffer(it) }
                 slot.clear()
                 sequencerCount--

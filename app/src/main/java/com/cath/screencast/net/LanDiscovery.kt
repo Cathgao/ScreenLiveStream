@@ -126,22 +126,9 @@ class LanDiscovery(private val context: Context? = null) {
                         val message = String(packet.data, 0, packet.length).trim()
                         val senderIp = packet.address.hostAddress ?: continue
 
-                        if (message.startsWith(PacketProtocol.DISCOVERY_ACK_PREFIX) ||
-                            message.startsWith(PacketProtocol.DISCOVERY_BEACON_PREFIX)
-                        ) {
-                            val parts = message.split(":")
-                            val devName = if (parts.size >= 2) parts[1] else "Android Receiver"
-                            val port = if (parts.size >= 3) parts[2].toIntOrNull() ?: 8888 else 8888
-                            val protocol = if (parts.size >= 4) {
-                                try {
-                                    TransportProtocol.valueOf(parts[3].uppercase())
-                                } catch (e: Exception) {
-                                    TransportProtocol.UDP
-                                }
-                            } else {
-                                TransportProtocol.UDP
-                            }
-
+                        val parsed = parseDiscoveryMessage(message)
+                        if (parsed != null) {
+                            val (devName, port, protocol) = parsed
                             val rtt = if (lastPingTime > 0) {
                                 (System.currentTimeMillis() - lastPingTime).coerceIn(1, 999).toInt()
                             } else {
@@ -302,10 +289,14 @@ class LanDiscovery(private val context: Context? = null) {
             // Ignore
         }
         scanSocket = null
-        try {
-            scanThread?.join(500)
-        } catch (e: Exception) {}
+        val threadRef = scanThread
         scanThread = null
+        threadRef?.interrupt()
+        if (threadRef != null && android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            try {
+                threadRef.join(500)
+            } catch (e: Exception) {}
+        }
         releaseMulticastLock()
     }
 
@@ -317,10 +308,14 @@ class LanDiscovery(private val context: Context? = null) {
             // Ignore
         }
         announceSocket = null
-        try {
-            announceThread?.join(500)
-        } catch (e: Exception) {}
+        val threadRef = announceThread
         announceThread = null
+        threadRef?.interrupt()
+        if (threadRef != null && android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            try {
+                threadRef.join(500)
+            } catch (e: Exception) {}
+        }
         releaseMulticastLock()
     }
 
@@ -340,5 +335,48 @@ class LanDiscovery(private val context: Context? = null) {
     companion object {
         private const val TAG = "LanDiscovery"
         private const val DEVICE_STALE_TIMEOUT_MS = 10_000L
+
+        /**
+         * Parses `<prefix><deviceName>:<port>:<protocol>` from the right so device names
+         * containing colons (e.g. "Alice: Quest 3") do not break port/protocol extraction.
+         */
+        internal fun parseDiscoveryMessage(message: String): Triple<String, Int, TransportProtocol>? {
+            val payload = when {
+                message.startsWith(PacketProtocol.DISCOVERY_ACK_PREFIX) ->
+                    message.removePrefix(PacketProtocol.DISCOVERY_ACK_PREFIX)
+                message.startsWith(PacketProtocol.DISCOVERY_BEACON_PREFIX) ->
+                    message.removePrefix(PacketProtocol.DISCOVERY_BEACON_PREFIX)
+                else -> return null
+            }
+            val lastColon = payload.lastIndexOf(':')
+            if (lastColon <= 0) {
+                return Triple(payload.ifBlank { "Android Receiver" }, 8888, TransportProtocol.UDP)
+            }
+            val tail = payload.substring(lastColon + 1).uppercase()
+            val maybeProto = try { TransportProtocol.valueOf(tail) } catch (_: Exception) { null }
+            return if (maybeProto != null) {
+                val beforeProto = payload.substring(0, lastColon)
+                val portColon = beforeProto.lastIndexOf(':')
+                if (portColon > 0) {
+                    val port = beforeProto.substring(portColon + 1).toIntOrNull()
+                    if (port != null && port in 1..65535) {
+                        val name = beforeProto.substring(0, portColon).ifBlank { "Android Receiver" }
+                        Triple(name, port, maybeProto)
+                    } else {
+                        Triple(beforeProto.ifBlank { "Android Receiver" }, 8888, maybeProto)
+                    }
+                } else {
+                    Triple(beforeProto.ifBlank { "Android Receiver" }, 8888, maybeProto)
+                }
+            } else {
+                val port = payload.substring(lastColon + 1).toIntOrNull()
+                if (port != null && port in 1..65535) {
+                    val name = payload.substring(0, lastColon).ifBlank { "Android Receiver" }
+                    Triple(name, port, TransportProtocol.UDP)
+                } else {
+                    Triple(payload.ifBlank { "Android Receiver" }, 8888, TransportProtocol.UDP)
+                }
+            }
+        }
     }
 }

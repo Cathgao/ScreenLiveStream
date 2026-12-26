@@ -61,7 +61,9 @@ class TcpReceiver : IReceiver {
 
         udpProbeThread = thread(start = true, name = "TcpReceiverUdpProbeThread") {
             try {
-                val ds = java.net.DatagramSocket(port)
+                val ds = java.net.DatagramSocket(null)
+                ds.reuseAddress = true
+                ds.bind(InetSocketAddress(port))
                 udpProbeSocket = ds
                 val buffer = ByteArray(2000)
                 val dp = java.net.DatagramPacket(buffer, buffer.size)
@@ -150,6 +152,10 @@ class TcpReceiver : IReceiver {
                                     }
 
                                     if (isPingStats) {
+                                        if (payloadSize != 8) {
+                                            SessionLog.w(TAG, "Invalid FLAG_PING_STATS payload size: $payloadSize")
+                                            break
+                                        }
                                         val rttMs = dis.readInt()
                                         val lossBp = dis.readInt()
                                         setRttStats(rttMs, lossBp / 100f)
